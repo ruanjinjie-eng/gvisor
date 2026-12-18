@@ -68,6 +68,9 @@ struct sysmsg {
   int32_t err_line;
   uint64_t debug;
   uint32_t thread_id;
+  // ring_page is the stub address of the per-thread SUD ring page, or 0 when
+  // PR_SYS_DISPATCH_RING is not armed on this stub thread.
+  uint64_t ring_page;
 };
 
 enum context_state {
@@ -78,6 +81,7 @@ enum context_state {
   CONTEXT_STATE_SYSCALL_NEED_TRAP,
   CONTEXT_STATE_UNEXPECTED_DEATH,
   CONTEXT_STATE_INVALID,
+  CONTEXT_STATE_RING,
 };
 
 // thread_context contains the current context of the sysmsg thread.
@@ -102,6 +106,7 @@ struct thread_context {
   uint64_t gs_used_by_app;
   uint64_t debug;
   uint64_t err;
+  uint32_t ring_seq;
 };
 
 enum stub_error {

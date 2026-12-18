@@ -259,6 +259,18 @@ struct thread_context* queue_get_context(struct sysmsg* sysmsg) {
     sysmsg->context = ctx;
     store_release(&ctx->thread_id, sysmsg->thread_id);
     store_release(&ctx->acked_time, rdtsc());
+    if (sysmsg->ring_page != 0) {
+      uint32_t* ring = (uint32_t*)sysmsg->ring_page;
+      uint32_t seq = load_acquire(ring);
+      store_release(&ctx->ring_seq, seq);
+      store_release(&ctx->state, CONTEXT_STATE_RING);
+      if (load_acquire(&ctx->sentry_fast_path) == 0) {
+        int ret = sys_futex(&ctx->state, FUTEX_WAKE, 1, NULL, NULL, 0);
+        if (ret < 0) {
+          panic(STUB_ERROR_FUTEX, ret);
+        }
+      }
+    }
     return ctx;
   }
   return NULL;
@@ -413,6 +425,19 @@ struct thread_context* switch_context(struct sysmsg* sysmsg,
       if (ret < 0) {
         panic(STUB_ERROR_FUTEX, ret);
       }
+    }
+  }
+
+  if (sysmsg->ring_page != 0) {
+    uint32_t* ring = (uint32_t*)sysmsg->ring_page;
+    uint32_t evt = load_acquire(ring);
+    uint32_t rpl = load_acquire(ring + 1);
+    uint32_t next = (evt > rpl ? evt : rpl) + 1;
+    store_release(ring + 1, next);
+    store_release(ring, next);
+    int ret = sys_futex(ring, FUTEX_WAKE, 1, NULL, NULL, 0);
+    if (ret < 0) {
+      panic(STUB_ERROR_FUTEX, ret);
     }
   }
 

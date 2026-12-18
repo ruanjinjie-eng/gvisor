@@ -16,6 +16,7 @@ package systrap
 
 import (
 	"fmt"
+	"os"
 	"sync/atomic"
 	"time"
 
@@ -33,6 +34,18 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sync"
 )
+
+// disableFutexSwap restores the separate FUTEX_WAKE + FUTEX_WAIT handshake
+// between the Sentry and the syscall thread.
+var disableFutexSwap = os.Getenv("GVISOR_DISABLE_FUTEX_SWAP") != ""
+
+// disableSeccompRing restores SECCOMP_IOCTL_NOTIF_RECV for the syscall
+// thread's seccomp listener.
+var disableSeccompRing = os.Getenv("GVISOR_DISABLE_SECCOMP_RING") != ""
+
+// disableSeccompRingReplyWait keeps the separate NOTIF_SEND and ring wait
+// handshake on kernels that support the shared ring.
+var disableSeccompRingReplyWait = os.Getenv("GVISOR_DISABLE_SECCOMP_RING_REPLY_WAIT") != ""
 
 // syscallThreadMessageSize is the size of the syscall message, which consists
 // of sentry and stub messages (one page each).
@@ -126,6 +139,15 @@ type syscallThread struct {
 	// or -1 if none. The zero value is not valid.
 	seccompNotify     atomicbitops.Int32
 	seccompNotifyResp linux.SeccompNotifResp
+
+	// seccompRingAddr is the read-only mapping of the seccomp notification
+	// shared ring, or 0 if the ring is not in use.
+	seccompRingAddr uintptr
+	// seccompRingSlots is the number of slots in the shared ring.
+	seccompRingSlots uint32
+	// seccompRingReplyWait is true if the kernel supports
+	// SECCOMP_IOCTL_NOTIF_RING_REPLY_WAIT.
+	seccompRingReplyWait bool
 }
 
 func (t *syscallThread) init(seccompNotify bool) error {
@@ -174,6 +196,13 @@ func (t *syscallThread) init(seccompNotify bool) error {
 }
 
 func (t *syscallThread) destroy() {
+	if t.seccompRingAddr != 0 {
+		errno := hostsyscall.RawSyscallErrno(unix.SYS_MUNMAP, t.seccompRingAddr, uintptr(hostarch.PageSize), 0)
+		if errno != 0 {
+			panic(fmt.Sprintf("munmap seccomp ring failed: %v", errno))
+		}
+		t.seccompRingAddr = 0
+	}
 	closeSeccompNotifyFD(&t.seccompNotify)
 	if t.sentryAddr != 0 {
 		errno := hostsyscall.RawSyscallErrno(
@@ -215,6 +244,7 @@ func (t *syscallThread) installSeccompNotify() error {
 	if errno != 0 {
 		t.thread.Debugf("PERF: failed to set SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP: %v", errno)
 	}
+	t.setupSeccompRing(owned)
 	return nil
 }
 
@@ -272,13 +302,30 @@ func (t *syscallThread) syscall(sysno uintptr, args ...arch.SyscallArgument) (ui
 	}
 
 	if t.seccompNotify.Load() >= 0 {
-		if err := t.notifySeccompThread(); err != nil {
-			t.thread.Warningf("%s", err)
-			return 0, errDeadSubprocess
+		if t.seccompRingAddr != 0 && t.seccompRingReplyWait && !disableSeccompRingReplyWait {
+			if err := t.replyAndWaitSeccompNotify(); err != nil {
+				t.thread.Warningf("%s", err)
+				return 0, errDeadSubprocess
+			}
+		} else {
+			if err := t.notifySeccompThread(); err != nil {
+				t.thread.Warningf("%s", err)
+				return 0, errDeadSubprocess
+			}
+			if err := t.waitForSeccompNotify(); err != nil {
+				t.thread.Warningf("failed waiting for seccomp notify: %s", err)
+				return 0, errDeadSubprocess
+			}
 		}
-		if err := t.waitForSeccompNotify(); err != nil {
-			t.thread.Warningf("failed waiting for seccomp notify: %s", err)
-			return 0, errDeadSubprocess
+	} else if !disableFutexSwap {
+		// Notify the syscall thread about a new syscall request and wait
+		// for its reply in a single FUTEX_SWAP call: the wake half hands
+		// the CPU to the syscall thread, the wait half sleeps until the
+		// syscall thread calls FUTEX_WAKE on sentryMsg.state.
+		cur := atomic.AddUint32(&sentryMsg.state, 1)
+		if errno := futexSwapUint32(&sentryMsg.state, cur); errno != 0 {
+			futexWakeUint32(&sentryMsg.state)
+			futexWaitWake(&sentryMsg.state, cur)
 		}
 	} else {
 		// Notify the syscall thread about a new syscall request.

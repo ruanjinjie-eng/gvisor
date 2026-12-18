@@ -93,6 +93,9 @@ var (
 	// Memory region to store instances of sysmsg.ThreadContext.
 	stubContextRegion    uintptr
 	stubContextRegionLen uintptr
+	// Memory region to store the per-thread SUD ring pages.
+	stubRingRegion    uintptr
+	stubRingRegionLen uintptr
 	// The memory blob with precompiled seccomp rules.
 	stubSysmsgRules     uintptr
 	stubSysmsgRulesLen  uintptr
@@ -152,10 +155,22 @@ type platformContext struct {
 	// needToPullFullState indicates that the Sentry doesn't have a full
 	// state of the thread.
 	needToPullFullState bool
+
+	// ring is the active SUD ring session, if any.
+	ring ringSession
+
+	// ac is the arch context from the most recent Switch.
+	ac *arch.Context64
 }
 
 // PullFullState implements platform.Context.PullFullState.
 func (c *platformContext) PullFullState(as platform.AddressSpace, ac *arch.Context64) error {
+	if c.ring.active {
+		if err := c.ringAbort(ac, true); err != nil {
+			return err
+		}
+		return nil
+	}
 	if !c.needToPullFullState {
 		return nil
 	}
@@ -169,6 +184,9 @@ func (c *platformContext) PullFullState(as platform.AddressSpace, ac *arch.Conte
 
 // FullStateChanged implements platform.Context.FullStateChanged.
 func (c *platformContext) FullStateChanged() {
+	if c.ring.active {
+		c.ring.sentryChanged = true
+	}
 	c.needRestoreFPState = true
 	c.needToPullFullState = false
 }
@@ -177,8 +195,15 @@ func (c *platformContext) FullStateChanged() {
 func (c *platformContext) Switch(ctx pkgcontext.Context, mm platform.MemoryManager, ac *arch.Context64, cpu int32) (*linux.SignalInfo, hostarch.AccessType, error) {
 	as := mm.AddressSpace()
 	s := as.(*subprocess)
+	c.ac = ac
 	if s.dead.Load() {
+		c.ringClear()
 		return nil, hostarch.NoAccess, errDeadSubprocessContext
+	}
+	if c.ring.active && c.ring.sc.subprocess != s {
+		if err := c.ringAbort(nil, false); err != nil {
+			return nil, hostarch.NoAccess, err
+		}
 	}
 	if err := s.activateContext(c); err != nil {
 		return nil, hostarch.NoAccess, err
@@ -243,6 +268,9 @@ func (c *platformContext) NotifyInterrupt() {
 
 // Release releases all platform resources used by the platformContext.
 func (c *platformContext) Release() {
+	if c.ring.active {
+		_ = c.ringAbort(nil, false)
+	}
 	if sc := c.sharedContext.Swap(nil); sc != nil {
 		sc.release()
 	}
@@ -250,6 +278,9 @@ func (c *platformContext) Release() {
 
 // PrepareSleep implements platform.Context.PrepareSleep.
 func (c *platformContext) PrepareSleep() {
+	if c.ring.active {
+		_ = c.ringAbort(nil, true)
+	}
 	ctx := c.sharedContext.Load()
 	if ctx == nil {
 		return
@@ -262,7 +293,11 @@ func (c *platformContext) PrepareSleep() {
 
 // PrepareUninterruptibleSleep implements
 // platform.Context.PrepareUninterruptibleSleep.
-func (*platformContext) PrepareUninterruptibleSleep() {}
+func (c *platformContext) PrepareUninterruptibleSleep() {
+	if c.ring.active {
+		_ = c.ringAbort(nil, true)
+	}
+}
 
 // PrepareStop implements platform.Context.PrepareStop.
 func (c *platformContext) PrepareStop() {
@@ -270,10 +305,18 @@ func (c *platformContext) PrepareStop() {
 }
 
 // PrepareExecve implements platform.Context.PrepareExecve.
-func (*platformContext) PrepareExecve() {}
+func (c *platformContext) PrepareExecve() {
+	if c.ring.active {
+		_ = c.ringAbort(nil, true)
+	}
+}
 
 // PrepareExit implements platform.Context.PrepareExit.
-func (*platformContext) PrepareExit() {}
+func (c *platformContext) PrepareExit() {
+	if c.ring.active {
+		_ = c.ringAbort(nil, true)
+	}
+}
 
 // Systrap represents a collection of seccomp subprocesses.
 type Systrap struct {

@@ -42,6 +42,14 @@ const (
 	SECCOMP_IOCTL_NOTIF_SET_FLAGS = 0x40082104
 
 	SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP = 1
+
+	SECCOMP_IOCTL_NOTIF_RING_SETUP      = 0x40082105
+	SECCOMP_IOCTL_NOTIF_RING_REPLY_WAIT = 0xc0182106
+
+	SECCOMP_NOTIF_RING_MAX_SLOTS = 32
+	SECCOMP_NOTIF_RING_VERSION   = 1
+	SECCOMP_NOTIF_RING_FREE      = 0
+	SECCOMP_NOTIF_RING_READY     = 1
 )
 
 // BPFAction is an action for a BPF filter.
@@ -165,6 +173,31 @@ type SeccompNotif struct {
 	Pid   int32
 	Flags uint32
 	Data  SeccompData
+}
+
+// SeccompNotifRingSetup is equivalent to struct seccomp_notif_ring_setup.
+type SeccompNotifRingSetup struct {
+	_       structs.HostLayout
+	NrSlots uint32
+	Flags   uint32
+}
+
+// SeccompNotifRingEvent is equivalent to struct seccomp_notif_ring_event.
+type SeccompNotifRingEvent struct {
+	_     structs.HostLayout
+	ID    uint64
+	Pid   uint32
+	State uint32
+	Data  SeccompData
+}
+
+// SeccompNotifRing is equivalent to struct seccomp_notif_ring.
+type SeccompNotifRing struct {
+	_        structs.HostLayout
+	Version  uint32
+	NrSlots  uint32
+	Reserved [2]uint32
+	Events   [SECCOMP_NOTIF_RING_MAX_SLOTS]SeccompNotifRingEvent
 }
 
 // String returns a human-friendly representation of this `SeccompData`.

@@ -1190,6 +1190,11 @@ func sandboxProcessEnv(conf *config.Config, opts sandboxProcessEnvOptions) []str
 		// address space.
 		env = append(env, "GLIBC_TUNABLES=glibc.pthread.rseq=0")
 	}
+	for _, k := range []string{"GVISOR_DISABLE_FUTEX_SWAP", "GVISOR_DISABLE_SUD_RING", "GVISOR_DISABLE_SECCOMP_RING", "GVISOR_DISABLE_SECCOMP_RING_REPLY_WAIT"} {
+		if v, ok := os.LookupEnv(k); ok {
+			env = append(env, k+"="+v)
+		}
+	}
 	return env
 }
 

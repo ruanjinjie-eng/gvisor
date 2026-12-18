@@ -120,6 +120,14 @@ func (systrapSeccomp) SyscallFilters(vars precompiledseccomp.Values) seccomp.Sys
 				seccomp.EqualTo(linux.SECCOMP_IOCTL_NOTIF_SET_FLAGS),
 				seccomp.EqualTo(linux.SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP),
 			},
+			seccomp.PerArg{
+				seccomp.NonNegativeFD{},
+				seccomp.EqualTo(linux.SECCOMP_IOCTL_NOTIF_RING_SETUP),
+			},
+			seccomp.PerArg{
+				seccomp.NonNegativeFD{},
+				seccomp.EqualTo(linux.SECCOMP_IOCTL_NOTIF_RING_REPLY_WAIT),
+			},
 		},
 		unix.SYS_WAITID: seccomp.PerArg{
 			seccomp.EqualTo(unix.P_PID),

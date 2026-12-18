@@ -70,6 +70,10 @@ const (
 	stubSysmsgStartVar = "stub_sysmsg_start"
 )
 
+// prSysDispatchRing is PR_SYS_DISPATCH_RING, the SUD mode that publishes
+// intercepted syscalls into a shared ring page.
+const prSysDispatchRing = 4
+
 // StubLayout holds the addresses of the systrap stub mapping.
 // All addresses in [Start, ROMapEnd] must have the same upper 32 bits.
 type StubLayout struct {
@@ -204,6 +208,13 @@ func StubProcess(vars precompiledseccomp.Values) *seccomp.Program {
 					seccomp.EqualTo(stubStart),
 					seccomp.EqualTo(stubROMapLen),
 					seccomp.EqualTo(0),
+				},
+				seccomp.PerArg{
+					seccomp.EqualTo(unix.PR_SET_SYSCALL_USER_DISPATCH),
+					seccomp.EqualTo(prSysDispatchRing),
+					seccomp.EqualTo(stubStart),
+					seccomp.EqualTo(stubROMapLen),
+					seccomp.GreaterThanOrEqual(stubROMapEnd),
 				},
 			}),
 			unix.SYS_GETPPID: fromInit(),

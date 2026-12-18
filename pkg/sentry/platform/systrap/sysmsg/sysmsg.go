@@ -160,6 +160,9 @@ type Msg struct {
 	Debug uint64
 	// ThreadID is the ID of the sysmsg thread.
 	ThreadID uint32
+	// RingPage is the stub address of the per-thread SUD ring page, or 0
+	// when PR_SYS_DISPATCH_RING is not armed.
+	RingPage uint64
 }
 
 // ContextState defines the reason the context has exited back to the sentry,
@@ -204,6 +207,9 @@ const (
 	ContextStateUnexpectedDeath
 	// ContextStateInvalid is an invalid state that the sentry should never see.
 	ContextStateInvalid
+	// ContextStateRing means that the context is parked on the SUD ring
+	// page waiting for the sentry to reply to a ring event.
+	ContextStateRing
 )
 
 const (
@@ -286,6 +292,10 @@ type ThreadContext struct {
 	Debug uint64
 	// SigError is an error code that clarifies the nature of the signal.
 	SigError uint64
+	// RingSeq is the ring page's evt_seq observed when the stub thread
+	// picked up this context; evt_seq values beyond it are events the
+	// sentry has not consumed yet.
+	RingSeq uint32
 }
 
 // StubError are values that represent known stub-thread failure modes.
@@ -322,6 +332,7 @@ func (m *Msg) Init(threadID uint32) {
 	m.Line = -1
 	m.ThreadID = threadID
 	m.Context = 0
+	m.RingPage = 0
 }
 
 // Init initializes the ThreadContext instance.
@@ -332,6 +343,7 @@ func (c *ThreadContext) Init(initialThreadID uint32) {
 	c.SignalInfo = linux.SignalInfo{}
 	c.State = ContextStateNone
 	c.ThreadID = initialThreadID
+	c.RingSeq = 0
 }
 
 // ConvertSysmsgErr converts m.Err to platform.ContextError.

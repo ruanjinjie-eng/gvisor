@@ -271,6 +271,13 @@ func stubInit() {
 	stubContextRegionLen = sysmsg.AllocatedSizeofThreadContextStruct * (maxGuestContexts + 1)
 	mapLen, _ = hostarch.PageRoundUp(mapLen + stubContextRegionLen)
 
+	// Allocate per-thread SUD ring pages.
+	if !disableSUDRing {
+		stubRingRegion = mapLen
+		stubRingRegionLen = hostarch.PageSize * uintptr(maxChildThreads)
+		mapLen, _ = hostarch.PageRoundUp(mapLen + stubRingRegionLen)
+	}
+
 	// Try a few times to avoid cases when new mappings are created.
 	for i := 0; i < 32; i++ {
 		if i == 0 { // fast path
@@ -318,6 +325,9 @@ func stubInit() {
 	stubContextQueueRegion += uintptr(gap)
 	stubSpinningThreadQueueAddr += uintptr(gap)
 	stubContextRegion += uintptr(gap)
+	if !disableSUDRing {
+		stubRingRegion += uintptr(gap)
+	}
 
 	// Copy the stub to the address.
 	targetSlice := unsafe.Slice((*byte)(unsafe.Pointer(stubStart)), procStubLen)
@@ -331,6 +341,9 @@ func stubInit() {
 	stubContextQueueRegion += stubStart
 	stubSpinningThreadQueueAddr += stubStart
 	stubContextRegion += stubStart
+	if !disableSUDRing {
+		stubRingRegion += stubStart
+	}
 
 	// Align stubSysmsgStack to the per-thread stack size.
 	// Look at sysmsg/sighandler.c:sysmsg_addr() for more details.
@@ -384,6 +397,6 @@ func stubInit() {
 
 	// Set the end.
 	stubEnd = stubStart + mapLen + uintptr(gap)
-	log.Debugf("stubStart %x stubSysmsgStart %x stubSysmsgStack %x, stubContextQueue %x, stubThreadContextRegion %x, mapLen %x", stubStart, stubSysmsgStart, stubSysmsgStack, stubContextQueueRegion, stubContextRegion, mapLen)
+	log.Debugf("stubStart %x stubSysmsgStart %x stubSysmsgStack %x, stubContextQueue %x, stubThreadContextRegion %x, stubRingRegion %x, mapLen %x", stubStart, stubSysmsgStart, stubSysmsgStack, stubContextQueueRegion, stubContextRegion, stubRingRegion, mapLen)
 	log.Debugf("%s", archState.String())
 }

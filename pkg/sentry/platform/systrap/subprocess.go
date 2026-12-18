@@ -86,6 +86,10 @@ type thread struct {
 	// sysmsgStackID is a stack ID in subprocess.sysmsgStackPool.
 	sysmsgStackID uint64
 
+	// ringArmed is true if the thread has PR_SYS_DISPATCH_RING armed with
+	// its ring page.
+	ringArmed bool
+
 	// initRegs are the initial registers for the first thread.
 	//
 	// These are used for the register set for system calls.
@@ -152,6 +156,11 @@ type subprocess struct {
 	// threadContextRegion defines the ThreadContext memory region start
 	// within the sentry address space.
 	threadContextRegion uintptr
+
+	// ringRegion defines the SUD ring memory region start within the sentry
+	// address space, one page per stub thread.
+	ringRegion    uintptr
+	ringPageCount uint32
 
 	// memoryFile is used to allocate a sysmsg stack which is shared between a
 	// stub process and the Sentry.
@@ -296,6 +305,18 @@ func (s *subprocess) handlePtraceSyscallRequest(req any) {
 		}
 
 		t.initRegs = ptraceThread.initRegs
+
+		id, ok := s.sysmsgStackPool.Get()
+		if !ok {
+			handlePtraceSyscallRequestError(req, "unable to allocate a sysmsg stub thread")
+			return
+		}
+		t.sysmsgStackID = id
+		fail := func(format string, values ...any) {
+			s.sysmsgStackPool.Put(id)
+			handlePtraceSyscallRequestError(req, format, values...)
+		}
+
 		// Set the parent death signal to SIGKILL.
 		_, err = t.syscallIgnoreInterrupt(&t.initRegs, unix.SYS_PRCTL,
 			arch.SyscallArgument{Value: linux.PR_SET_PDEATHSIG},
@@ -306,38 +327,54 @@ func (s *subprocess) handlePtraceSyscallRequest(req any) {
 			arch.SyscallArgument{Value: 0},
 		)
 		if err != nil {
-			handlePtraceSyscallRequestError(req, "prctl: %v", err)
+			fail("prctl: %v", err)
 			return
 		}
 
 		// Enable syscall user dispatch for trapping guest system calls.
-		// This mechanism, introduced in kernel 5.11, is generally more
-		// efficient than seccomp. On old kernels, syscalls will be
-		// trapped by seccomp.
-		_, err = t.syscallIgnoreInterrupt(&t.initRegs, unix.SYS_PRCTL,
-			arch.SyscallArgument{Value: unix.PR_SET_SYSCALL_USER_DISPATCH},
-			arch.SyscallArgument{Value: unix.PR_SYS_DISPATCH_ON},
-			arch.SyscallArgument{Value: stubStart},
-			arch.SyscallArgument{Value: stubROMapEnd - stubStart},
-			arch.SyscallArgument{Value: 0})
-		if err != nil {
-			if errors.Is(err, unix.EINVAL) {
-				t.Debugf("PERF: PR_SET_SYSCALL_USER_DISPATCH isn't supported. User syscalls will be trapped by seccomp.")
+		// Try the ring mode first, where intercepted syscalls are handled
+		// without a signal frame. Fall back to the signal mode on kernels
+		// without PR_SYS_DISPATCH_RING or when it is disabled by sysctl.
+		if !disableSUDRing {
+			ringAddr := stubRingRegion + uintptr(id)*hostarch.PageSize
+			_, err = t.syscallIgnoreInterrupt(&t.initRegs, unix.SYS_PRCTL,
+				arch.SyscallArgument{Value: unix.PR_SET_SYSCALL_USER_DISPATCH},
+				arch.SyscallArgument{Value: prSysDispatchRing},
+				arch.SyscallArgument{Value: stubStart},
+				arch.SyscallArgument{Value: stubROMapEnd - stubStart},
+				arch.SyscallArgument{Value: ringAddr})
+			if err == nil {
+				t.ringArmed = true
+				t.Debugf("PERF: PR_SYS_DISPATCH_RING enabled")
+			} else if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EPERM) || errors.Is(err, unix.ENOSYS) {
+				t.Debugf("PERF: PR_SYS_DISPATCH_RING isn't supported: %v", err)
 			} else {
-				handlePtraceSyscallRequestError(req, "prctl: %v", err)
+				fail("prctl: %v", err)
 				return
 			}
 		}
-
-		id, ok := s.sysmsgStackPool.Get()
-		if !ok {
-			handlePtraceSyscallRequestError(req, "unable to allocate a sysmsg stub thread")
-			return
+		if !t.ringArmed {
+			// This mechanism, introduced in kernel 5.11, is generally more
+			// efficient than seccomp. On old kernels, syscalls will be
+			// trapped by seccomp.
+			_, err = t.syscallIgnoreInterrupt(&t.initRegs, unix.SYS_PRCTL,
+				arch.SyscallArgument{Value: unix.PR_SET_SYSCALL_USER_DISPATCH},
+				arch.SyscallArgument{Value: unix.PR_SYS_DISPATCH_ON},
+				arch.SyscallArgument{Value: stubStart},
+				arch.SyscallArgument{Value: stubROMapEnd - stubStart},
+				arch.SyscallArgument{Value: 0})
+			if err != nil {
+				if errors.Is(err, unix.EINVAL) {
+					t.Debugf("PERF: PR_SET_SYSCALL_USER_DISPATCH isn't supported. User syscalls will be trapped by seccomp.")
+				} else {
+					fail("prctl: %v", err)
+					return
+				}
+			}
 		}
-		t.sysmsgStackID = id
 
 		if e := hostsyscall.RawSyscallErrno(unix.SYS_TGKILL, uintptr(t.tgid), uintptr(t.tid), uintptr(unix.SIGSTOP)); e != 0 {
-			handlePtraceSyscallRequestError(req, "tkill failed: %v", e)
+			fail("tkill failed: %v", e)
 			return
 		}
 
@@ -501,6 +538,36 @@ func (s *subprocess) mapSharedRegions() {
 	}
 
 	s.threadContextRegion = sentryThreadContextRegionAddr
+
+	if disableSUDRing || stubRingRegionLen == 0 {
+		return
+	}
+	ringFR, err := s.memoryFile.Allocate(uint64(stubRingRegionLen), opts)
+	if err != nil {
+		panic("failed to allocate a new subprocess ring memory region")
+	}
+	sentryRingRegionAddr, errno := hostsyscall.RawSyscall6(
+		unix.SYS_MMAP,
+		0,
+		uintptr(ringFR.Length()),
+		unix.PROT_WRITE|unix.PROT_READ,
+		unix.MAP_SHARED|unix.MAP_FILE,
+		uintptr(s.memoryFile.FD()), uintptr(ringFR.Start))
+	if errno != 0 {
+		panic(fmt.Sprintf("mmap failed for subprocess ring memory region: %v", errno))
+	}
+	if _, err := s.syscallThread.syscall(
+		unix.SYS_MMAP,
+		arch.SyscallArgument{Value: uintptr(stubRingRegion)},
+		arch.SyscallArgument{Value: uintptr(ringFR.Length())},
+		arch.SyscallArgument{Value: uintptr(unix.PROT_READ | unix.PROT_WRITE)},
+		arch.SyscallArgument{Value: uintptr(unix.MAP_SHARED | unix.MAP_FILE | unix.MAP_FIXED)},
+		arch.SyscallArgument{Value: uintptr(s.memoryFile.FD())},
+		arch.SyscallArgument{Value: uintptr(ringFR.Start)}); err != nil {
+		panic(fmt.Sprintf("failed to mmap ring region into syscall thread: %v", err))
+	}
+	s.ringRegion = sentryRingRegionAddr
+	s.ringPageCount = uint32(stubRingRegionLen / hostarch.PageSize)
 }
 
 func (s *subprocess) mapPrivateRegions() {
@@ -896,12 +963,48 @@ func (s *subprocess) decAwakeContexts() {
 // The second return value is true if a syscall instruction can be replaced on
 // a function call.
 func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSyscall bool, shouldPatchSyscall bool, at hostarch.AccessType, err *platform.ContextError) {
-	// Reset necessary registers.
-	regs := &ac.StateData().Regs
-	s.resetSysemuRegs(regs)
 	ctx := c.sharedContext.Load()
-	ctx.shared.Regs = regs.PtraceRegs
-	s.restoreArchSpecificState(ctx.shared, ac)
+	if c.ring.active {
+		if c.ring.sc != ctx {
+			if err := c.ringAbort(nil, false); err != nil {
+				return false, false, hostarch.NoAccess, err
+			}
+		} else {
+			if !c.interrupt.Enable() {
+				if err := c.ringAbort(ac, true); err != nil {
+					return false, false, hostarch.NoAccess, err
+				}
+				ctx.clearInterrupt()
+				c.signalInfo = linux.SignalInfo{Signo: int32(platform.SignalInterrupt)}
+				return false, false, hostarch.NoAccess, nil
+			}
+			defer func() {
+				ctx.clearInterrupt()
+				c.interrupt.Disable()
+			}()
+			if c.ring.pending {
+				if c.ringCanReply(ac) {
+					c.ringReply(ac)
+					c.ring.pending = false
+					return s.ringWaitLoop(c, ac)
+				}
+				// The Sentry changed registers beyond the syscall return
+				// value, so take the context off the ring and run it
+				// through the regular path.
+				if err := c.ringAbort(ac, true); err != nil {
+					return false, false, hostarch.NoAccess, err
+				}
+				return s.pushContext(c, ac, ctx)
+			}
+			if st := ctx.state(); st != sysmsg.ContextStateRing {
+				if err := c.ringAbort(ac, true); err != nil {
+					return false, false, hostarch.NoAccess, err
+				}
+				return s.finishContextState(c, ac, ctx, st, false)
+			}
+			return s.ringWaitLoop(c, ac)
+		}
+	}
 
 	// Check for interrupts, and ensure that future interrupts signal the context.
 	if !c.interrupt.Enable() {
@@ -914,6 +1017,18 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
 		ctx.clearInterrupt()
 		c.interrupt.Disable()
 	}()
+
+	return s.pushContext(c, ac, ctx)
+}
+
+// pushContext places the context onto the context queue and waits for a stub
+// thread to either execute it under the SUD ring or hand back an event.
+func (s *subprocess) pushContext(c *platformContext, ac *arch.Context64, ctx *sharedContext) (isSyscall bool, shouldPatchSyscall bool, at hostarch.AccessType, err *platform.ContextError) {
+	// Reset necessary registers.
+	regs := &ac.StateData().Regs
+	s.resetSysemuRegs(regs)
+	ctx.shared.Regs = regs.PtraceRegs
+	s.restoreArchSpecificState(ctx.shared, ac)
 
 	restoreFPState(ctx, c, ac)
 
@@ -935,6 +1050,23 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
 	}
 
 	ctxState := ctx.state()
+	if ctxState == sysmsg.ContextStateRing {
+		ring := s.ringPageForThread(ctx.threadID())
+		if ring == nil {
+			return false, false, hostarch.NoAccess, corruptedSharedMemoryErr("ring state without ring page")
+		}
+		seq := atomic.LoadUint32(&ctx.shared.RingSeq)
+		c.ringStart(ctx, ring, seq, ac)
+		return s.ringWaitLoop(c, ac)
+	}
+	return s.finishContextState(c, ac, ctx, ctxState, true)
+}
+
+// finishContextState converts a context state published by a stub thread into
+// the result of switchToApp. When copyLive is set, the register state saved in
+// shared memory is copied into ac; otherwise ac already holds the merged state.
+func (s *subprocess) finishContextState(c *platformContext, ac *arch.Context64, ctx *sharedContext, ctxState sysmsg.ContextState, copyLive bool) (isSyscall bool, shouldPatchSyscall bool, at hostarch.AccessType, err *platform.ContextError) {
+	regs := &ac.StateData().Regs
 
 	// Check if there's been an error.
 	if ctxState == sysmsg.ContextStateUnexpectedDeath {
@@ -955,10 +1087,12 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
 		}
 	}
 
-	// Copy register state locally.
-	regs.PtraceRegs = ctx.shared.Regs
-	s.retrieveArchSpecificState(ctx.shared, ac)
-	c.needToPullFullState = true
+	if copyLive {
+		// Copy register state locally.
+		regs.PtraceRegs = ctx.shared.Regs
+		s.retrieveArchSpecificState(ctx.shared, ac)
+		c.needToPullFullState = true
+	}
 	// We have a signal. We verify however, that the signal was
 	// either delivered from the kernel or from this process. We
 	// don't respect other signals.
@@ -1294,6 +1428,9 @@ func (s *subprocess) createSysmsgThreadLocked() error {
 	msgSelf := uint64(sysmsgStackAddr + sysmsg.MsgOffsetFromSharedStack)
 	sysThread.setMsg(sysmsg.StackAddrToMsg(sentryStackAddr))
 	sysThread.msg.Init(threadID)
+	if p.ringArmed && threadID < s.ringPageCount {
+		sysThread.msg.RingPage = uint64(stubRingRegion + uintptr(threadID)*hostarch.PageSize)
+	}
 	sysThread.msg.Self = msgSelf
 	sysThread.msg.SyshandlerStack = uint64(sysmsg.StackAddrToSyshandlerStack(sysThread.sysmsgPerThreadMemAddr()))
 	sysThread.msg.Syshandler = uint64(stubSysmsgStart + uintptr(sysmsg.Sighandler_blob_offset____export_syshandler))
